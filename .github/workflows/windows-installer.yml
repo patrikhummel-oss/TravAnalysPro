@@ -2120,7 +2120,7 @@ jobs:
           if (-not (Test-Path $exe)) { throw 'Program-EXE saknas.' }
           $publishedApp = Join-Path $dist 'app'
           New-Item -ItemType Directory -Force $publishedApp | Out-Null
-          Get-ChildItem -LiteralPath $app -File | Where-Object { $_.Name -notmatch '^test(?:_|\.)' -and $_.Name -ne 'build_release.py' } | Copy-Item -Destination $publishedApp
+                    Get-ChildItem -LiteralPath $app -File | Where-Object { ($_.Name -eq 'test_coupon_model.js' -or $_.Name -notmatch '^test(?:_|\.)') -and $_.Name -ne 'build_release.py' } | Copy-Item -Destination $publishedApp
           # Verify frozen source/module selection and compatibility with the actual updater preflight.
           function Test-Frozen([string]$File) {
               $p = Start-Process -FilePath $File -ArgumentList '--host-check' -Wait -PassThru
