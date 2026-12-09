@@ -1,4 +1,4 @@
-name: TravAnalys Pro - Windows installer candidate R2
+name: TravAnalys Pro - Windows installer compact R3
 on:
   workflow_dispatch:
 permissions:
@@ -1973,54 +1973,168 @@ jobs:
           X3BhbmVsLnB5UEsBAhQDFAAAAAgAvHmJXTtwR/qUEAAA+CoAAAoAAAAAAAAAAAAAAKSBIAYCAHVwZGF0ZXIucHlQSwUGAAAAAEgA
           SACkEQAA3BYCAAAA
           '@ | Add-Content -LiteralPath windows-build/program.b64 -Encoding ascii
-      - name: Bygg och testa Windowsinstallationen
+      - name: Bygg och testa kompakt Windowsinstallation
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $env:PYTHONUTF8 = '1'
           $root = Join-Path $PWD 'windows-build'
-          $stage = Join-Path $root 'stage'
-          $app = Join-Path $stage 'app'
-          $rt = Join-Path $stage 'runtime'
-          New-Item -ItemType Directory -Force $app,$rt | Out-Null
+          $app = Join-Path $root 'stage\app'
+          New-Item -ItemType Directory -Force $app | Out-Null
           $zip = Join-Path $root 'program.zip'
           [IO.File]::WriteAllBytes($zip,[Convert]::FromBase64String([IO.File]::ReadAllText((Join-Path $root 'program.b64'))))
           if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '154c0b6c62f2134baea07c6eaf9c91e7d03b0ea133182191903e5c7b7d21d1df') { throw 'Fel programkontrollsumma.' }
           Expand-Archive -LiteralPath $zip -DestinationPath $app
           if ((Get-Content (Join-Path $app 'VERSION.txt') -Raw).Trim() -ne '2.7.0') { throw 'Fel programversion.' }
-          # Use a complete relocatable Windows CPython from the build machine, not a runtime downloader.
-          $base = (& python -c "import sys; print(sys.base_prefix)").Trim()
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $base 'pythonw.exe'))) { throw 'Windows-Python saknas.' }
-          & robocopy $base $rt /E /XD site-packages Scripts __pycache__ /XF '*.pyc' /NFL /NDL /NJH /NJS /NP
-          if ($LASTEXITCODE -gt 7) { throw 'Kopiering av runtime misslyckades.' }
-          $global:LASTEXITCODE = 0
-          $site = Join-Path $rt 'Lib\site-packages'
-          New-Item -ItemType Directory -Force $site | Out-Null
-          # Pip runs only on the Windows BUILD runner. The end-user installer is offline.
-          & python -m pip install --disable-pip-version-check --no-compile --target $site 'pywebview==6.2.1' 'openpyxl==3.1.5' 'pdfplumber==0.11.9' 'reportlab==4.4.9'
+          # Isolated build environment, not the runner's full Python installation.
+          $venv = Join-Path $root 'venv'
+          & python -m venv $venv
+          if ($LASTEXITCODE -ne 0) { throw 'Byggmiljön kunde inte skapas.' }
+          $py = Join-Path $venv 'Scripts\python.exe'
+          & $py -m pip install --disable-pip-version-check 'pyinstaller==6.16.0' 'pywebview==6.2.1' 'openpyxl==3.1.5' 'pdfplumber==0.11.9' 'reportlab==4.4.9'
           if ($LASTEXITCODE -ne 0) { throw 'Byggberoenden kunde inte installeras.' }
-          $py = Join-Path $rt 'python.exe'
-          & $py -I -c "import sys, pathlib, sqlite3, ssl, webview, clr, openpyxl, pdfplumber, reportlab; assert pathlib.Path(sys.base_prefix).resolve() == pathlib.Path(sys.executable).resolve().parent; print(sys.version)"
-          if ($LASTEXITCODE -ne 0) { throw 'Den medföljande runtime-miljön klarade inte importtestet.' }
-          $launcher = Join-Path $app 'desktop_launcher.pyw'
-          $src = Get-Content -LiteralPath $launcher -Raw
-          $src = $src.Replace('import updater', "for key in ('PYTHONHOME','PYTHONPATH','PYTHONUSERBASE'): os.environ.pop(key,None)" + [Environment]::NewLine + "os.environ['PYTHONNOUSERSITE']='1'" + [Environment]::NewLine + 'import updater')
-          [IO.File]::WriteAllText($launcher,$src,[Text.UTF8Encoding]::new($false))
           Push-Location $app
           try {
-              & $py -E -s selfcheck.py
+              & $py selfcheck.py
               if ($LASTEXITCODE -ne 0) { throw 'Självtest misslyckades.' }
-              & $py -E -s -m unittest discover -p 'test_*.py'
+              & $py -m unittest discover -p 'test_*.py'
               if ($LASTEXITCODE -ne 0) { throw 'Python-regressionstester misslyckades.' }
               Get-ChildItem test*.js | ForEach-Object {
                   & node $_.FullName
                   if ($LASTEXITCODE -ne 0) { throw "JavaScript-test misslyckades: $_" }
               }
           } finally { Pop-Location }
-          # Remove only test-generated caches from the staged program.
-          Get-ChildItem -LiteralPath $app -Directory -Recurse -Filter '__pycache__' | Remove-Item -Recurse -Force
-          # Microsoft standalone installer, signed by Microsoft, bundled for offline installation.
-          $wv = Join-Path $root 'WebView2RuntimeX64.exe'
-          Invoke-WebRequest 'https://go.microsoft.com/fwlink/?linkid=2124701' -OutFile $wv
+          # Only runtime code and libraries enter the package. Test fixtures stay in CI.
+          $hostFile = Join-Path $root 'frozen_host.py'
+          @'
+          """Frozen desktop host for the existing verified source/update layout."""
+          import importlib
+          import os
+          import re
+          import runpy
+          import sys
+          import traceback
+          from pathlib import Path
+
+          APP_NAMES = ('server.py', 'selfcheck.py')
+          VERSION_DIR = re.compile(r'(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})')
+
+
+          def resolve_script(arg, baseline, localdata):
+              p = Path(arg).resolve()
+              if p.name not in APP_NAMES or not p.is_file():
+                  raise ValueError('Otillåten programstart.')
+              if p.parent == baseline.resolve():
+                  return p
+              for edition in ('STANDARD', 'DEV'):
+                  root = (localdata / 'TravAnalysPro-program' / edition / 'versions').resolve()
+                  if p.parent.parent == root:
+                      if VERSION_DIR.fullmatch(p.parent.name):
+                          return p
+                      if p.name == 'selfcheck.py' and re.fullmatch(r'\.update-[A-Za-z0-9_-]+', p.parent.name):
+                          return p
+              raise ValueError('Programfilen ligger utanför installations- och uppdateringsmapparna.')
+
+
+          def load_local(name, folder):
+              module = importlib.import_module(name)
+              if Path(module.__file__).resolve().parent != folder.resolve():
+                  raise RuntimeError('Fel programversion laddades: ' + name)
+              return module
+
+
+          def activate(folder):
+              os.chdir(folder)
+              sys.path.insert(0, str(folder))
+              for name in ('instance_lock', 'core', 'updater', 'update_panel', 'server'):
+                  load_local(name, folder)
+
+
+          def main():
+              base = Path(sys.executable).resolve().parent / 'app'
+              data = Path(os.environ.get('LOCALAPPDATA') or Path.home())
+              args = sys.argv[1:]
+              if args == ['--host-check']:
+                  activate(base)
+                  import webview, clr, openpyxl, pdfplumber
+                  load_local('selfcheck', base).check()
+                  import shutil, tempfile
+                  with tempfile.TemporaryDirectory() as t:
+                      saved = os.environ.get('LOCALAPPDATA')
+                      try:
+                          os.environ['LOCALAPPDATA'] = t
+                          stage = Path(t) / 'TravAnalysPro-program' / 'STANDARD' / 'versions' / '.update-hostcheck'
+                          stage.parent.mkdir(parents=True)
+                          shutil.copytree(base, stage)
+                          load_local('updater', base).preflight(stage)
+                      finally:
+                          if saved is None: os.environ.pop('LOCALAPPDATA', None)
+                          else: os.environ['LOCALAPPDATA'] = saved
+                  print('OK: fryst startare, externa programfiler och uppdateringens självtest.')
+                  return 0
+              if args and Path(args[0]).name in APP_NAMES:
+                  script = resolve_script(args[0], base, data)
+                  activate(script.parent)
+                  sys.argv = [str(script), *args[1:]]
+                  if script.name == 'selfcheck.py':
+                      load_local('selfcheck', script.parent).check()
+                      return 0
+                  return load_local('server', script.parent).main() or 0
+              if not (base / 'desktop_launcher.pyw').is_file():
+                  raise RuntimeError('Programfiler saknas.')
+              activate(base)
+              sys.argv = [str(base / 'desktop_launcher.pyw'), *args]
+              runpy.run_path(str(base / 'desktop_launcher.pyw'), run_name='__main__')
+              return 0
+
+
+          if __name__ == '__main__':
+              data = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'TravAnalysPro-desktop'
+              data.mkdir(parents=True, exist_ok=True)
+              child = len(sys.argv) > 1 and Path(sys.argv[1]).name in APP_NAMES
+              testing = '--host-check' in sys.argv
+              log = data / ('selfcheck-host.log' if testing or (child and Path(sys.argv[1]).name == 'selfcheck.py') else ('server-host.log' if child else 'launcher-host.log'))
+              with log.open('w', encoding='utf-8', buffering=1) as stream:
+                  if sys.stdout is None: sys.stdout = stream
+                  if sys.stderr is None: sys.stderr = stream
+                  try:
+                      rc = main()
+                  except Exception:
+                      traceback.print_exc(file=stream)
+                      if not child and not testing and os.name == 'nt':
+                          import ctypes
+                          ctypes.windll.user32.MessageBoxW(None, 'Startfel. Kontrollera ' + str(log), 'TravAnalys Pro', 0x10)
+                      rc = 1
+              raise SystemExit(rc)
+          '@ | Set-Content -LiteralPath $hostFile -Encoding utf8
+          $distRoot = Join-Path $root 'dist'
+          $freezeArgs = @('--noconfirm','--clean','--onedir','--windowed','--name','TravAnalysPro','--distpath',$distRoot,'--workpath',(Join-Path $root 'pyinstaller-work'),'--specpath',$root,'--paths',$app,
+           '--hidden-import','server','--hidden-import','selfcheck','--hidden-import','desktop_window','--hidden-import','updater','--hidden-import','update_panel',
+           '--hidden-import','webview.platforms.winforms','--hidden-import','webview.platforms.edgechromium',
+           '--collect-all','webview','--collect-all','pythonnet','--collect-all','clr_loader','--collect-all','pypdfium2','--collect-all','pypdfium2_raw',
+           '--exclude-module','reportlab','--exclude-module','tkinter','--exclude-module','PyQt5','--exclude-module','PyQt6','--exclude-module','PySide2','--exclude-module','PySide6','--exclude-module','cefpython3',$hostFile)
+          & $py -m PyInstaller @freezeArgs
+          if ($LASTEXITCODE -ne 0) { throw 'PyInstaller misslyckades.' }
+          $dist = Join-Path $distRoot 'TravAnalysPro'
+          $exe = Join-Path $dist 'TravAnalysPro.exe'
+          if (-not (Test-Path $exe)) { throw 'Program-EXE saknas.' }
+          $publishedApp = Join-Path $dist 'app'
+          New-Item -ItemType Directory -Force $publishedApp | Out-Null
+          Get-ChildItem -LiteralPath $app -File | Where-Object { $_.Name -notmatch '^test(?:_|\.)' -and $_.Name -ne 'build_release.py' } | Copy-Item -Destination $publishedApp
+          # Verify frozen source/module selection and compatibility with the actual updater preflight.
+          function Test-Frozen([string]$File) {
+              $p = Start-Process -FilePath $File -ArgumentList '--host-check' -Wait -PassThru
+              if ($p.ExitCode -ne 0) {
+                  $log = Join-Path $env:LOCALAPPDATA 'TravAnalysPro-desktop\selfcheck-host.log'
+                  if (Test-Path $log) { Get-Content $log | Write-Host }
+                  throw "Fryst program klarade inte självtestet: $($p.ExitCode)"
+              }
+          }
+          Test-Frozen $exe
+          # Small official bootstrapper only. Already installed WebView2 is reused.
+          $wv = Join-Path $root 'WebView2Bootstrapper.exe'
+          Invoke-WebRequest 'https://go.microsoft.com/fwlink/?linkid=2124703' -OutFile $wv
+          if ((Get-Item $wv).Length -gt 8MB) { throw 'WebView2-bootstrappern är oväntat stor.' }
           $sig = Get-AuthenticodeSignature $wv
           if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'WebView2-signaturen kunde inte verifieras.' }
           $iss = Join-Path $root 'TravAnalysPro.iss'
@@ -2037,23 +2151,22 @@ jobs:
           ArchitecturesAllowed=x64compatible
           ArchitecturesInstallIn64BitMode=x64compatible
           OutputDir=output
-          OutputBaseFilename=TravAnalysPro_Setup_2.7.0
+          OutputBaseFilename=TravAnalysPro_Setup_2.7.0_Compact
           Compression=lzma2
           SolidCompression=yes
           UninstallDisplayName=TravAnalys Pro
-          UninstallDisplayIcon={app}\runtime\pythonw.exe
+          UninstallDisplayIcon={app}\TravAnalysPro.exe
           CloseApplications=yes
           RestartApplications=no
           WizardStyle=modern
           [Languages]
           Name: "sv"; MessagesFile: "compiler:Languages\Swedish.isl"
           [Files]
-          Source: "stage\app\*"; DestDir: "{app}\app"; Flags: ignoreversion recursesubdirs createallsubdirs
-          Source: "stage\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
-          Source: "WebView2RuntimeX64.exe"; Flags: dontcopy
+          Source: "dist\TravAnalysPro\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+          Source: "WebView2Bootstrapper.exe"; Flags: dontcopy
           [Icons]
-          Name: "{userdesktop}\TravAnalys Pro"; Filename: "{app}\runtime\pythonw.exe"; Parameters: "-E -s ""{app}\app\desktop_launcher.pyw"""; WorkingDir: "{app}\app"
-          Name: "{userprograms}\TravAnalys Pro"; Filename: "{app}\runtime\pythonw.exe"; Parameters: "-E -s ""{app}\app\desktop_launcher.pyw"""; WorkingDir: "{app}\app"
+          Name: "{userdesktop}\TravAnalys Pro"; Filename: "{app}\TravAnalysPro.exe"; WorkingDir: "{app}"
+          Name: "{userprograms}\TravAnalys Pro"; Filename: "{app}\TravAnalysPro.exe"; WorkingDir: "{app}"
           [Code]
           const
             WVKey = 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
@@ -2061,6 +2174,8 @@ jobs:
           var V: String;
           begin
             Result := False;
+            if RegQueryStringValue(HKLM64, WVKey, 'pv', V) then
+              if (V <> '') and (V <> '0.0.0.0') then Result := True;
             if RegQueryStringValue(HKLM32, WVKey, 'pv', V) then
               if (V <> '') and (V <> '0.0.0.0') then Result := True;
             if RegQueryStringValue(HKCU, WVKey, 'pv', V) then
@@ -2071,12 +2186,12 @@ jobs:
           begin
             Result := '';
             if not HasWebView then begin
-              ExtractTemporaryFile('WebView2RuntimeX64.exe');
-              if not Exec(ExpandConstant('{tmp}\WebView2RuntimeX64.exe'), '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then begin
+              ExtractTemporaryFile('WebView2Bootstrapper.exe');
+              if not Exec(ExpandConstant('{tmp}\WebView2Bootstrapper.exe'), '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then begin
                 Result := 'WebView2 kunde inte startas.'; exit;
               end;
               if not HasWebView then begin
-                Result := 'WebView2-installationen kunde inte verifieras. Felkod: ' + IntToStr(ExitCode); exit;
+                Result := 'WebView2-installationen kunde inte verifieras. Internet kan krävas om WebView2 saknas. Felkod: ' + IntToStr(ExitCode); exit;
               end;
             end;
           end;
@@ -2099,38 +2214,49 @@ jobs:
           if (-not (Test-Path $iscc)) { throw 'Inno Setup 6 saknas på byggmaskinen.' }
           & $iscc $iss
           if ($LASTEXITCODE -ne 0) { throw 'Inno Setup-bygget misslyckades.' }
-          $setup = Join-Path $root 'output\TravAnalysPro_Setup_2.7.0.exe'
+          $setup = Join-Path $root 'output\TravAnalysPro_Setup_2.7.0_Compact.exe'
           if (-not (Test-Path $setup)) { throw 'Setup.exe saknas.' }
-          # Actual Windows install/uninstall smoke test on disposable runner-local data.
-          $data = Join-Path $env:LOCALAPPDATA 'TravAnalysPro'
-          New-Item -ItemType Directory -Force $data | Out-Null
-          $db = Join-Path $data 'archive.sqlite3'
-          if (Test-Path $db) { throw 'Testmiljön får inte innehålla befintlig databas.' }
-          & $py -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('create table sentinel(value text)'); c.execute('insert into sentinel values (?)',('bevara',)); c.commit(); c.close()" $db
-          if ($LASTEXITCODE -ne 0) { throw 'Kunde inte skapa testdatabas.' }
-          $before = (Get-FileHash $db).Hash
+          $size = [math]::Round((Get-Item $setup).Length / 1MB, 2)
+          Write-Host "Setup.exe: $size MiB"
+          if ($size -gt 100) { Write-Warning 'Storleksmålet 100 MiB uppnåddes inte.' }
+          # Install/uninstall with disposable STANDARD/DEV databases, backups and settings.
+          $sentinels = @()
+          foreach ($edition in @('TravAnalysPro','TravAnalysPro-DEV')) {
+              $data = Join-Path $env:LOCALAPPDATA $edition
+              New-Item -ItemType Directory -Force $data | Out-Null
+              $db = Join-Path $data 'archive.sqlite3'
+              if (Test-Path $db) { throw 'Testmiljön får inte innehålla befintlig databas.' }
+              & $py -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('create table sentinel(value text)'); c.execute('insert into sentinel values (?)',('bevara',)); c.commit(); c.close()" $db
+              if ($LASTEXITCODE -ne 0) { throw 'Kunde inte skapa testdatabas.' }
+              $backups = Join-Path $data 'archive-backups'
+              New-Item -ItemType Directory -Force $backups | Out-Null
+              $backup = Join-Path $backups 'backup-sentinel.sqlite3'
+              Copy-Item $db $backup
+              $sentinels += $db,$backup
+          }
+          $before = @{}
+          foreach ($f in $sentinels) { $before[$f] = (Get-FileHash $f).Hash }
           $p = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Windowsinstallation misslyckades: $($p.ExitCode)" }
           $installed = Join-Path $env:LOCALAPPDATA 'Programs\TravAnalysPro'
-          $installedPy = Join-Path $installed 'runtime\python.exe'
-          if (-not (Test-Path $installedPy)) { throw 'Installerad Python-runtime saknas.' }
-          & $installedPy -I -c "import sqlite3,ssl,webview,clr,openpyxl,pdfplumber"
-          if ($LASTEXITCODE -ne 0) { throw 'Installerade beroenden saknas.' }
-          & $installedPy -E -s (Join-Path $installed 'app\selfcheck.py')
-          if ($LASTEXITCODE -ne 0) { throw 'Installerat självtest misslyckades.' }
-          if ((Get-FileHash $db).Hash -ne $before) { throw 'Installationen ändrade testdatabasen.' }
+          $installedExe = Join-Path $installed 'TravAnalysPro.exe'
+          if (-not (Test-Path $installedExe)) { throw 'Installerad program-EXE saknas.' }
+          Test-Frozen $installedExe
+          foreach ($f in $sentinels) { if ((Get-FileHash $f).Hash -ne $before[$f]) { throw 'Installationen ändrade sparade uppgifter.' } }
           $cfg = Join-Path $env:LOCALAPPDATA 'TravAnalysPro-program\STANDARD\source.json'
           $cfgHash = (Get-FileHash $cfg).Hash
           $uninstaller = Join-Path $installed 'unins000.exe'
           $p = Start-Process $uninstaller -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Avinstallation misslyckades: $($p.ExitCode)" }
-          if ((Get-FileHash $db).Hash -ne $before -or (Get-FileHash $cfg).Hash -ne $cfgHash) { throw 'Avinstallationen ändrade sparade uppgifter.' }
+          if (Test-Path $installedExe) { throw 'Programfilen finns kvar efter avinstallation.' }
+          foreach ($f in $sentinels) { if ((Get-FileHash $f).Hash -ne $before[$f]) { throw 'Avinstallationen ändrade sparade uppgifter.' } }
+          if ((Get-FileHash $cfg).Hash -ne $cfgHash) { throw 'Uppdateringsinställningen ändrades.' }
           (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content "$setup.sha256" -Encoding ascii
-          Write-Host 'Windowsinstallation, privat runtime, självtest och avinstallation verifierade. Grafiskt fönster kräver separat interaktivt test.'
+          Write-Host 'Kompakt EXE, självtest, uppdateringsförtest, installation och avinstallation verifierade. Grafiskt fönster kräver separat interaktivt test.'
       - uses: actions/upload-artifact@v4
         with:
-          name: TravAnalysPro-Windows-Setup-2.7.0-R2
+          name: TravAnalysPro-Windows-Setup-2.7.0-Compact
           path: |
-            windows-build/output/TravAnalysPro_Setup_2.7.0.exe
-            windows-build/output/TravAnalysPro_Setup_2.7.0.exe.sha256
+            windows-build/output/TravAnalysPro_Setup_2.7.0_Compact.exe
+            windows-build/output/TravAnalysPro_Setup_2.7.0_Compact.exe.sha256
           if-no-files-found: error
