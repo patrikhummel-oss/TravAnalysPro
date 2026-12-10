@@ -1,0 +1,116 @@
+name: TravAnalys Pro - Publicera programuppdatering
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'TravAnalys_Pro_*_STANDARD.zip'
+      - 'TravAnalys_Pro_*_STANDARD.zip.sha256'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: travanalys-standard-release
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Kontrollera version och paket
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, pathlib, re, stat, zipfile
+          root = pathlib.Path('.')
+          found = []
+          for p in root.glob('TravAnalys_Pro_*_STANDARD.zip'):
+              m = re.fullmatch(r'TravAnalys_Pro_((?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5}))_STANDARD\.zip', p.name)
+              if m:
+                  found.append((tuple(map(int,m[1].split('.'))),m[1],p))
+          assert found, 'Inget STANDARD-paket hittades'
+          _, version, p = max(found)
+          checksum = pathlib.Path(str(p)+'.sha256')
+          expected = checksum.read_text(encoding='ascii').strip().lower()
+          assert re.fullmatch('[a-f0-9]{64}',expected)
+          assert p.stat().st_size <= 32*1024*1024
+          assert hashlib.sha256(p.read_bytes()).hexdigest()==expected
+          dest=pathlib.Path('release-test')
+          dest.mkdir()
+          with zipfile.ZipFile(p) as z:
+              files=z.infolist()
+              assert len(files)<=500 and sum(i.file_size for i in files)<=80*1024*1024
+              seen=set()
+              for i in files:
+                  n=i.filename
+                  assert re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,119}',n) and not n.endswith('.')
+                  assert n.split('.')[0].upper() not in {'CON','PRN','AUX','NUL',*(f'COM{x}' for x in range(10)),*(f'LPT{x}' for x in range(10))}
+                  assert not i.is_dir() and not i.flag_bits&1 and stat.S_IFMT(i.external_attr>>16) in (0,stat.S_IFREG)
+                  assert n.casefold() not in seen
+                  seen.add(n.casefold())
+              assert z.testzip() is None
+              assert z.read('VERSION.txt').decode('ascii').strip()==version
+              for i in files:
+                  (dest/i.filename).write_bytes(z.read(i))
+          output=pathlib.Path('verified-release')
+          output.mkdir()
+          (output/p.name).write_bytes(p.read_bytes())
+          (output/checksum.name).write_bytes((expected+'\n').encode('ascii'))
+          print('Paket och kontrollsumma verifierade:', version)
+          PY
+      - name: Installera testberoenden
+        run: python -m pip install openpyxl==3.1.5 pdfplumber==0.11.9 reportlab==4.4.9
+      - name: Programtester
+        shell: bash
+        working-directory: release-test
+        run: |
+          set -euo pipefail
+          python selfcheck.py
+          python -m unittest discover -v
+          for test in test*.js; do node "$test"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-release
+          path: verified-release/
+          if-no-files-found: error
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release
+          path: verified-release
+      - name: Publicera endast nyare stabil version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd verified-release
+          files=(TravAnalys_Pro_*_STANDARD.zip)
+          [[ ${#files[@]} -eq 1 && -f "${files[0]}" ]]
+          file="${files[0]}"
+          v="${file#TravAnalys_Pro_}"
+          v="${v%_STANDARD.zip}"
+          expected="$(cat "$file.sha256")"
+          actual="$(sha256sum "$file" | cut -d' ' -f1)"
+          [[ "$actual" == "$expected" ]]
+          current="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)"
+          decision="$(python3 -c 'import sys; a,b=[tuple(map(int,x.split("."))) for x in sys.argv[1:]]; print("new" if a>b else "same" if a==b else "old")' "$v" "${current#v}")"
+          if [[ "$decision" == same ]]; then echo "Versionen finns redan."; exit 0; fi
+          [[ "$decision" == new ]]
+          gh release create "v$v" "$file" "$file.sha256" --target "$GITHUB_SHA" --latest --title "TravAnalys Pro $v STANDARD" --notes "Verifierad programuppdatering. Installeras via Sok efter uppdateringar."
+          gh release view "v$v" --json tagName,isDraft,isPrerelease,assets,url
